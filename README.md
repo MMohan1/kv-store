@@ -65,6 +65,8 @@ curl -X POST http://localhost:8080/batchPut \
 ```bash
 curl "http://localhost:8080/range?start=a&end=z"
 ```
+> Note: Keys are ordered lexicographically (byte-wise). Numeric keys should be zero-padded
+> (e.g., k001, k010, k100) if numeric ordering is desired.
 
 
 ## Configuration
@@ -234,7 +236,7 @@ The storage engine uses a Log-Structured Merge Tree (LSM-tree) architecture with
 - **Format**: Binary format with length-prefixed keys and values
 - **Components**:
   - **Data File**: Sorted key-value pairs
-  - **Sparse Index**: Maps keys to file offsets for fast lookups
+  - **InMemory Index**: Maps keys to file offsets for fast lookups
   - **Bloom Filter**: Probabilistic data structure to quickly check key existence
 
 #### 4. Compaction
@@ -251,8 +253,10 @@ The storage engine uses a Log-Structured Merge Tree (LSM-tree) architecture with
 2. **Check Immutable MemTables** (in-memory, newest first)
 3. **Check SSTables** (disk, newest first):
    - Use bloom filter to skip files that don't contain the key
-   - Use sparse index to find approximate location
+   - In-memory index mapping keys to file offsets inside the SSTable
    - Scan from that point to find exact key
+   - Currently implemented as a dense index (every key indexed)
+   - Can be optimized to a sparse index to reduce memory usage
 
 ### Write Path
 
@@ -348,6 +352,7 @@ On startup, the system:
 1. **No Index Persistence**
    - Indexes are rebuilt on every startup by scanning SSTables
    - Slow recovery time for large datasets
+   - Index is currently dense (one entry per key) and rebuilt on startup
    - **Impact**: Startup time increases with data size
 
 2. **Fixed Memtable Size**
@@ -402,6 +407,7 @@ On startup, the system:
 #### 1. Index Persistence
 - **Goal**: Persist indexes to disk for fast recovery
 - **Implementation**: Save index to `.idx` files alongside SSTables
+- Convert dense index to sparse index with configurable sampling rate
 - **Benefit**: O(1) recovery time instead of O(n) scan
 
 #### 2. Concurrency Improvements
@@ -517,7 +523,7 @@ kv-store/
 │       ├── sstable_iterator.go
 │       ├── bloom.go          # Bloom filter
 │       ├── encoding.go       # Value encoding/decoding
-│       ├── index.go          # Sparse index interface
+│       ├── index.go          # index interface
 │       ├── iterator.go        # Iterator interface
 │       ├── merge_iterator.go # Merges multiple iterators
 │       └── memtable_iterator.go
