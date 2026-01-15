@@ -1,0 +1,16 @@
+{
+  "server": {
+    "host": "0.0.0.0",
+    "port": 8080
+  },
+  "storage": {
+    "memtable_max_size": 1000,
+    "max_sstables_before_compact": 5,
+    "sstables_to_compact": 3,
+    "bloom_filter_base_size": 1024,
+    "data_dir": "."
+  },
+  "wal": {
+    "sync_on_every_write": true
+  }
+}
