@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"sort"
 	"sync"
+	"sync/atomic"
 )
 
 // Config holds storage configuration (can be embedded or passed)
@@ -27,12 +28,13 @@ type SSTable struct {
 
 type MemTable struct {
 	data       map[string]*Record
+	mu         sync.RWMutex
 	wal        *WAL
 	entryCount int
 }
 
 type Store struct {
-	mu           sync.RWMutex
+	mu           sync.Mutex
 	active       *MemTable
 	immutables   []*MemTable
 	flushCh      chan *MemTable
@@ -40,7 +42,7 @@ type Store struct {
 	compacting   sync.Mutex    // prevent concurrent compactions
 	sstableID    int
 	walID        int
-	sstables     []SSTable
+	sstables     atomic.Value // holds []SSTable
 	config       StorageConfig
 }
 
@@ -107,6 +109,7 @@ func NewStoreWithConfig(config StorageConfig) *Store {
 		compactionCh: make(chan struct{}, 1), // buffered to avoid blocking
 		config:       config,
 	}
+	store.sstables.Store([]SSTable{})
 
 	if err := store.recoverWAL(); err != nil {
 		log.Printf("[STARTUP] WAL recovery error: %v, continuing anyway", err)
@@ -120,91 +123,129 @@ func NewStoreWithConfig(config StorageConfig) *Store {
 }
 
 func (s *Store) Put(key, value string) error {
+	// 1️⃣ Stabilize active memtable pointer
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	mem := s.active
+	s.mu.Unlock()
 
+	// 2️⃣ WAL write (no store lock)
 	entry := encodeWALEntry("PUT", key, value)
-	if err := s.active.wal.Write(entry); err != nil {
+	if err := mem.wal.Write(entry); err != nil {
 		return fmt.Errorf("failed to write to WAL: %w", err)
 	}
-	s.active.data[key] = &Record{Value: value}
-	s.active.entryCount++
 
-	if s.active.entryCount >= s.config.MemTableMaxSize {
-		if err := s.rotateMemTable(); err != nil {
-			return fmt.Errorf("failed to rotate memtable: %w", err)
+	// 3️⃣ MemTable write
+	mem.mu.Lock()
+	mem.data[key] = &Record{Value: value}
+	mem.entryCount++
+	needRotate := mem.entryCount >= s.config.MemTableMaxSize
+	mem.mu.Unlock()
+
+	// 4️⃣ Rotate if needed (short store lock)
+	if needRotate {
+		s.mu.Lock()
+		if s.active == mem { // double-check
+			if err := s.rotateMemTable(); err != nil {
+				s.mu.Unlock()
+				return err
+			}
 		}
+		s.mu.Unlock()
 	}
+
 	return nil
 }
-
 func (s *Store) Delete(key string) error {
+	// 1️⃣ Stabilize active memtable pointer
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	mem := s.active
+	s.mu.Unlock()
 
+	// 2️⃣ WAL write (no store lock)
 	entry := encodeWALEntry("DEL", key, "")
-	if err := s.active.wal.Write(entry); err != nil {
+	if err := mem.wal.Write(entry); err != nil {
 		return fmt.Errorf("failed to write to WAL: %w", err)
 	}
-	s.active.data[key] = &Record{Deleted: true}
-	s.active.entryCount++
 
-	if s.active.entryCount >= s.config.MemTableMaxSize {
-		if err := s.rotateMemTable(); err != nil {
-			return fmt.Errorf("failed to rotate memtable: %w", err)
+	// 3️⃣ MemTable write
+	mem.mu.Lock()
+	mem.data[key] = &Record{Deleted: true}
+	mem.entryCount++
+	needRotate := mem.entryCount >= s.config.MemTableMaxSize
+	mem.mu.Unlock()
+
+	// 4️⃣ Rotate if needed (short store lock)
+	if needRotate {
+		s.mu.Lock()
+		if s.active == mem { // double-check
+			if err := s.rotateMemTable(); err != nil {
+				s.mu.Unlock()
+				return err
+			}
 		}
+		s.mu.Unlock()
 	}
+
 	return nil
 }
 
 func (s *Store) Get(key string) (*Record, bool) {
-	s.mu.RLock()
 
-	// 1. Active MemTable
-	if rec, ok := s.active.data[key]; ok {
+	// 1️⃣ Stabilize active memtable pointer
+	s.mu.Lock()
+	active := s.active
+	imms := s.immutables
+	s.mu.Unlock()
+
+	// 2️⃣ Active MemTable
+	active.mu.RLock()
+	if rec, ok := active.data[key]; ok {
+		active.mu.RUnlock()
 		if rec.Deleted {
-			s.mu.RUnlock()
-			log.Printf("[GET] key=%s found in active memtable but marked deleted", key)
+			log.Printf("[GET] key=%s found in active memtable but deleted", key)
 			return nil, false
 		}
-		s.mu.RUnlock()
 		log.Printf("[GET] key=%s hit in active memtable", key)
 		return rec, true
 	}
+	active.mu.RUnlock()
 
-	// 2. Immutable MemTables (newest → oldest)
-	for i := len(s.immutables) - 1; i >= 0; i-- {
-		if rec, ok := s.immutables[i].data[key]; ok {
+	// 3️⃣ Immutable MemTables (newest → oldest)
+	for i := len(imms) - 1; i >= 0; i-- {
+		mem := imms[i]
+
+		mem.mu.RLock()
+		if rec, ok := mem.data[key]; ok {
+			mem.mu.RUnlock()
 			if rec.Deleted {
-				s.mu.RUnlock()
-				log.Printf("[GET] key=%s found in immutable memtable index=%d but marked deleted", key, i)
+				log.Printf("[GET] key=%s found in immutable memtable index=%d but deleted", key, i)
 				return nil, false
 			}
-			s.mu.RUnlock()
 			log.Printf("[GET] key=%s hit in immutable memtable index=%d", key, i)
 			return rec, true
 		}
+		mem.mu.RUnlock()
 	}
 
-	// Copy SSTable list before unlocking
-	sstables := append([]SSTable(nil), s.sstables...)
-	s.mu.RUnlock()
+	// 4️⃣ SSTables (snapshot, newest → oldest)
+	sstables := s.sstables.Load().([]SSTable)
 
-	// 3. SSTables (newest → oldest)
 	for i := len(sstables) - 1; i >= 0; i-- {
 		sst := sstables[i]
 
 		if !sst.Bloom.MightContain(key) {
 			log.Println("[BLOOM] skip sstable", sst.File)
-			continue // skip file entirely
+			continue
 		}
+
 		reader := NewSSTableReader(sst.File, sst.Index)
 		if rec, ok := reader.Get(key); ok {
 			log.Printf("[GET] key=%s hit in sstable file=%s index=%d", key, sst.File, i)
 			return rec, true
 		}
 	}
-	log.Printf("[GET] key=%s not found in any structure", key)
+
+	log.Printf("[GET] key=%s not found", key)
 	return nil, false
 }
 
@@ -213,56 +254,88 @@ func (s *Store) BatchPut(keys []string, values []string) error {
 		return fmt.Errorf("keys and values length mismatch")
 	}
 
+	// 1️⃣ Stabilize active memtable pointer
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	mem := s.active
+	s.mu.Unlock()
 
-	// 1️⃣ Append all entries to WAL without syncing each (performance optimization)
+	// 2️⃣ Append all entries to WAL without syncing each
 	for i := 0; i < len(keys); i++ {
 		entry := encodeWALEntry("PUT", keys[i], values[i])
-		if err := s.active.wal.WriteWithoutSync(entry); err != nil {
+		if err := mem.wal.WriteWithoutSync(entry); err != nil {
 			return fmt.Errorf("WAL write failed: %w", err)
 		}
 	}
 
-	// 2️⃣ Sync once at the end for durability (faster than syncing each write)
-	if err := s.active.wal.Sync(); err != nil {
+	// 3️⃣ Sync once at the end
+	if err := mem.wal.Sync(); err != nil {
 		return fmt.Errorf("WAL sync failed: %w", err)
 	}
 
-	// 3️⃣ Apply all entries to MemTable
+	// 4️⃣ Apply all entries to MemTable
+	mem.mu.Lock()
 	for i := 0; i < len(keys); i++ {
-		s.active.data[keys[i]] = &Record{Value: values[i]}
-		s.active.entryCount++
+		mem.data[keys[i]] = &Record{Value: values[i]}
+		mem.entryCount++
 	}
+	needRotate := mem.entryCount >= s.config.MemTableMaxSize
+	mem.mu.Unlock()
 
-	// 4️⃣ Rotate MemTable if needed
-	if s.active.entryCount >= s.config.MemTableMaxSize {
-		s.rotateMemTable()
+	// 5️⃣ Rotate if needed (short store lock)
+	if needRotate {
+		s.mu.Lock()
+		if s.active == mem { // double-check
+			if err := s.rotateMemTable(); err != nil {
+				s.mu.Unlock()
+				return err
+			}
+		}
+		s.mu.Unlock()
 	}
 
 	return nil
 }
 
 func (s *Store) Range(start, end string) map[string]string {
-	s.mu.RLock()
+
+	// 1️⃣ Snapshot pointers (short store lock)
+	s.mu.Lock()
+	active := s.active
+	imms := s.immutables
+	s.mu.Unlock()
 
 	var iters []Iterator
 
-	// Active MemTable (newest)
+	// 2️⃣ Active MemTable (copy map)
+	active.mu.RLock()
+	activeCopy := make(map[string]*Record, len(active.data))
+	for k, v := range active.data {
+		activeCopy[k] = v
+	}
+	active.mu.RUnlock()
+
 	iters = append(iters,
-		NewMemTableIterator(s.active.data, start, end),
+		NewMemTableIterator(activeCopy, start, end),
 	)
 
-	// Immutable MemTables (new → old)
-	for i := len(s.immutables) - 1; i >= 0; i-- {
+	// 3️⃣ Immutable MemTables (new → old, copy each)
+	for i := len(imms) - 1; i >= 0; i-- {
+		mem := imms[i]
+
+		mem.mu.RLock()
+		memCopy := make(map[string]*Record, len(mem.data))
+		for k, v := range mem.data {
+			memCopy[k] = v
+		}
+		mem.mu.RUnlock()
+
 		iters = append(iters,
-			NewMemTableIterator(s.immutables[i].data, start, end),
+			NewMemTableIterator(memCopy, start, end),
 		)
 	}
 
-	// SSTables (new → old)
-	sstables := append([]SSTable(nil), s.sstables...)
-	s.mu.RUnlock()
+	// 4️⃣ SSTables snapshot (lock-free)
+	sstables := s.sstables.Load().([]SSTable)
 
 	for i := len(sstables) - 1; i >= 0; i-- {
 		it, err := NewSSTableIterator(sstables[i].File, start, end)
@@ -271,18 +344,19 @@ func (s *Store) Range(start, end string) map[string]string {
 		}
 	}
 
+	// 5️⃣ Merge & materialize result
 	merge := NewMergeIterator(iters)
 	defer merge.Close()
 
 	result := make(map[string]string)
 	for merge.Valid() {
 		rec := merge.Value()
-		// Skip deleted records (same behavior as Get API)
 		if !rec.Deleted {
 			result[merge.Key()] = rec.Value
 		}
 		merge.Next()
 	}
+
 	return result
 }
 
@@ -296,7 +370,9 @@ func (s *Store) rotateMemTable() error {
 	}
 
 	immutable := s.active
-	s.immutables = append(s.immutables, immutable)
+	newImms := append([]*MemTable{}, s.immutables...)
+	newImms = append(newImms, immutable)
+	s.immutables = newImms
 	s.flushCh <- immutable
 
 	newWAL, err := s.newWAL()
@@ -325,42 +401,62 @@ func (s *Store) newWAL() (*WAL, error) {
 func (s *Store) flushWorker() {
 	for mem := range s.flushCh {
 		log.Println("[FLUSH] started")
-		file, index, bloom, err := FlushMemTable(mem.data, s.sstableID, uint64(s.config.BloomFilterBaseSize))
+
+		// 1️⃣ Snapshot memtable data safely
+		mem.mu.RLock()
+		dataCopy := make(map[string]*Record, len(mem.data))
+		for k, v := range mem.data {
+			dataCopy[k] = v
+		}
+		mem.mu.RUnlock()
+
+		file, index, bloom, err := FlushMemTable(
+			dataCopy,
+			s.sstableID,
+			uint64(s.config.BloomFilterBaseSize),
+		)
 		if err != nil {
 			log.Printf("[FLUSH] failed: %v, will retry on next rotation", err)
-			// Don't crash - the memtable will be retried or data will be in WAL
-			// Mark this memtable as failed so it can be retried later if needed
 			continue
 		}
 
+		// 2️⃣ Publish new SSTable + remove immutable (short store lock)
 		s.mu.Lock()
-		s.sstables = append(s.sstables, SSTable{
+
+		// publish SSTable snapshot
+		old := s.sstables.Load().([]SSTable)
+		newSlice := append([]SSTable{}, old...)
+		newSlice = append(newSlice, SSTable{
 			File:  file,
 			Index: index,
 			Bloom: bloom,
 		})
+		s.sstables.Store(newSlice)
 		s.sstableID++
-		sstableCount := len(s.sstables)
+		sstableCount := len(newSlice)
 
-		// remove immutable memtable
-		for i, m := range s.immutables {
-			if m == mem {
-				s.immutables = append(s.immutables[:i], s.immutables[i+1:]...)
-				break
+		// remove immutable memtable (copy-on-write)
+		newImms := make([]*MemTable, 0, len(s.immutables))
+		for _, m := range s.immutables {
+			if m != mem {
+				newImms = append(newImms, m)
 			}
 		}
+		s.immutables = newImms
+
 		s.mu.Unlock()
 
+		// 3️⃣ Cleanup WAL after successful flush
 		mem.wal.CloseAndDelete()
+
 		log.Printf("[FLUSH] completed, SSTable count: %d", sstableCount)
 
-		// Trigger compaction if threshold reached
+		// 4️⃣ Trigger compaction if threshold reached
 		if sstableCount >= s.config.MaxSSTablesBeforeCompact {
 			select {
 			case s.compactionCh <- struct{}{}:
 				log.Println("[COMPACTION] triggered")
 			default:
-				// compaction already queued
 			}
 		}
 	}
@@ -419,6 +515,7 @@ func (s *Store) recoverWAL() error {
 func (s *Store) recoverSSTables() {
 	files := findSSTables()
 	maxID := -1
+	var recovered []SSTable
 
 	for _, file := range files {
 		var id int
@@ -434,11 +531,12 @@ func (s *Store) recoverSSTables() {
 			continue
 		}
 
-		s.sstables = append(s.sstables, SSTable{
+		recovered = append(recovered, SSTable{
 			File:  file,
 			Index: index,
 			Bloom: bloom,
 		})
+		s.sstables.Store(recovered)
 		s.sstableID = maxID + 1
 		log.Printf("[RECOVERY] SSTable loaded file=%s", file)
 	}
@@ -513,17 +611,16 @@ func (s *Store) compactSSTables() {
 	}
 	defer s.compacting.Unlock()
 
-	s.mu.RLock()
-	sstableCount := len(s.sstables)
-	s.mu.RUnlock()
+	// 1️⃣ Snapshot current SSTables
+	sstables := s.sstables.Load().([]SSTable)
+	sstableCount := len(sstables)
 
-	// Check if compaction is still needed
 	if sstableCount < s.config.MaxSSTablesBeforeCompact {
 		log.Println("[COMPACTION] not needed, SSTable count below threshold")
 		return
 	}
 
-	// Determine how many SSTables to merge
+	// 2️⃣ Determine how many SSTables to merge
 	toMerge := s.config.SSTablesToCompact
 	if sstableCount < toMerge {
 		toMerge = sstableCount
@@ -531,28 +628,20 @@ func (s *Store) compactSSTables() {
 
 	log.Printf("[COMPACTION] starting, merging %d oldest SSTables", toMerge)
 
-	// Get list of SSTables to merge (oldest first)
-	s.mu.RLock()
-	if len(s.sstables) < toMerge {
-		s.mu.RUnlock()
-		return
-	}
-
-	// Select oldest SSTables to merge
+	// 3️⃣ Select SSTables to merge (oldest first)
 	sstablesToMerge := make([]SSTable, toMerge)
-	copy(sstablesToMerge, s.sstables[:toMerge])
-	remainingSSTables := append([]SSTable(nil), s.sstables[toMerge:]...)
-	s.mu.RUnlock()
+	copy(sstablesToMerge, sstables[:toMerge])
 
-	// Create iterators for all SSTables to merge
-	// Reverse order so newest (last) gets lowest priority and wins in MergeIterator
+	remainingSSTables := make([]SSTable, len(sstables)-toMerge)
+	copy(remainingSSTables, sstables[toMerge:])
+
+	// 4️⃣ Create iterators (newest → oldest)
 	var iters []Iterator
 	for i := len(sstablesToMerge) - 1; i >= 0; i-- {
 		sst := sstablesToMerge[i]
-		it, err := NewSSTableIterator(sst.File, "", "") // full range
+		it, err := NewSSTableIterator(sst.File, "", "")
 		if err != nil {
 			log.Printf("[COMPACTION] failed to create iterator for %s: %v", sst.File, err)
-			// Close already opened iterators
 			for _, openedIt := range iters {
 				openedIt.Close()
 			}
@@ -561,11 +650,10 @@ func (s *Store) compactSSTables() {
 		iters = append(iters, it)
 	}
 
-	// Use MergeIterator to handle duplicates (newer wins based on priority)
 	merge := NewMergeIterator(iters)
 	defer merge.Close()
 
-	// Build new merged SSTable
+	// 5️⃣ Allocate new SSTable ID (short store lock)
 	s.mu.Lock()
 	newID := s.sstableID
 	s.sstableID++
@@ -576,21 +664,17 @@ func (s *Store) compactSSTables() {
 		Offsets: make(map[string]int64),
 	}
 
-	// Estimate bloom filter size based on expected entries
-	// Count unique keys in SSTables being merged (rough estimate)
+	// 6️⃣ Bloom filter sizing (unchanged)
 	estimatedKeys := 0
 	for _, sst := range sstablesToMerge {
 		if idx, ok := sst.Index.(*SSTableIndex); ok {
 			estimatedKeys += len(idx.Keys)
 		}
 	}
-	// Use larger bloom filter for merged SSTables
-	// Formula: m = -n*ln(p) / (ln(2)^2) where p=0.01 (1% false positive rate)
-	// Simplified: ~10 bits per key for 1% false positive rate
-	// Add 50% headroom for deduplication (merged SSTable will have fewer unique keys)
+
 	bloomSize := int(float64(estimatedKeys) * 0.5 * 10)
 	if bloomSize < s.config.BloomFilterBaseSize {
-		bloomSize = s.config.BloomFilterBaseSize // minimum size
+		bloomSize = s.config.BloomFilterBaseSize
 	}
 	filter := NewBloomFilter(uint64(bloomSize))
 
@@ -600,11 +684,10 @@ func (s *Store) compactSSTables() {
 		return
 	}
 
-	// Write merged data (MergeIterator handles duplicates, keeping newest)
+	// 7️⃣ Write merged data
 	entryCount := 0
 	for merge.Valid() {
 		rec := merge.Value()
-		// Skip deleted records during compaction (tombstone cleanup)
 		if !rec.Deleted {
 			if err := builder.Add(merge.Key(), rec.Value); err != nil {
 				builder.Close()
@@ -623,19 +706,18 @@ func (s *Store) compactSSTables() {
 		return
 	}
 
-	// Atomically replace old SSTables with new one
-	s.mu.Lock()
-	// Remove old SSTables from list
-	s.sstables = remainingSSTables
-	// Add new merged SSTable at the beginning (it's now the oldest)
-	s.sstables = append([]SSTable{{
+	// 8️⃣ Publish new SSTable snapshot atomically
+	newSnapshot := make([]SSTable, 0, len(remainingSSTables)+1)
+	newSnapshot = append(newSnapshot, SSTable{
 		File:  filename,
 		Index: index,
 		Bloom: filter,
-	}}, s.sstables...)
-	s.mu.Unlock()
+	})
+	newSnapshot = append(newSnapshot, remainingSSTables...)
 
-	// Delete old SSTable files
+	s.sstables.Store(newSnapshot)
+
+	// 9️⃣ Delete old SSTables
 	for _, sst := range sstablesToMerge {
 		if err := os.Remove(sst.File); err != nil {
 			log.Printf("[COMPACTION] warning: failed to delete %s: %v", sst.File, err)
@@ -647,13 +729,8 @@ func (s *Store) compactSSTables() {
 	log.Printf("[COMPACTION] completed, merged %d SSTables into %s (%d entries)",
 		toMerge, filename, entryCount)
 
-	// Check if more compaction is needed
-	s.mu.RLock()
-	newCount := len(s.sstables)
-	s.mu.RUnlock()
-
-	if newCount >= s.config.MaxSSTablesBeforeCompact {
-		// Trigger another compaction round
+	// 🔁 Trigger another compaction if needed
+	if len(newSnapshot) >= s.config.MaxSSTablesBeforeCompact {
 		select {
 		case s.compactionCh <- struct{}{}:
 		default:
