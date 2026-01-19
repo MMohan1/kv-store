@@ -6,8 +6,9 @@ import (
 )
 
 type SSTableIndex struct {
-	Offsets map[string]int64
-	Keys    []string // sorted
+	Offsets    map[string]int64
+	Keys       []string // sorted
+	entryCount uint64
 }
 
 func (s *SSTableIndex) Add(key string, offset int64) {

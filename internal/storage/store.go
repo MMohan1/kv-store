@@ -71,35 +71,6 @@ func findSSTables() []string {
 	return files
 }
 
-func findMaxSSTableID() int {
-	files, _ := filepath.Glob("sstable-*.db")
-
-	maxID := -1
-	for _, f := range files {
-		var id int
-		_, err := fmt.Sscanf(f, "sstable-%d.db", &id)
-		if err != nil {
-			continue
-		}
-		if id > maxID {
-			maxID = id
-		}
-	}
-	return maxID
-}
-
-// NewStore creates a new Store with default configuration
-func NewStore() *Store {
-	return NewStoreWithConfig(StorageConfig{
-		MemTableMaxSize:          1000,
-		MaxSSTablesBeforeCompact: 5,
-		SSTablesToCompact:        3,
-		BloomFilterBaseSize:      1024,
-		DataDir:                  ".",
-		WALSyncOnEveryWrite:      true,
-	})
-}
-
 // NewStoreWithConfig creates a new Store with the given configuration
 func NewStoreWithConfig(config StorageConfig) *Store {
 	store := &Store{
@@ -325,7 +296,7 @@ func (s *Store) newWAL() (*WAL, error) {
 func (s *Store) flushWorker() {
 	for mem := range s.flushCh {
 		log.Println("[FLUSH] started")
-		file, index, bloom, err := FlushMemTable(mem.data, s.sstableID, uint64(s.config.BloomFilterBaseSize))
+		file, index, bloom, err := FlushMemTableSparse(mem.data, s.sstableID, uint64(s.config.BloomFilterBaseSize))
 		if err != nil {
 			log.Printf("[FLUSH] failed: %v, will retry on next rotation", err)
 			// Don't crash - the memtable will be retried or data will be in WAL
@@ -445,7 +416,7 @@ func (s *Store) recoverSSTables() {
 }
 
 func (s *Store) rebuildSSTableMetadata(file string) (Index, Filter, error) {
-	index := &SSTableIndex{
+	index := &SSSparseIndex{
 		Offsets: make(map[string]int64),
 	}
 	filter := NewBloomFilter(uint64(s.config.BloomFilterBaseSize))
@@ -482,6 +453,7 @@ func (s *Store) rebuildSSTableMetadata(file string) (Index, Filter, error) {
 
 		// Add to index and filter
 		filter.Add(key)
+
 		index.Add(key, entryOffset)
 
 		// Move offset forward
